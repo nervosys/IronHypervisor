@@ -109,9 +109,11 @@ ih sandbox vm machine type cloud-01 cirros            # type at its serial conso
   returns its last N bytes (up to 1 MiB), and `POST /machines/{name}/console`
   types the request body at it. Without an agent it is the only way in.
 - **Stopping** such a machine from the API stops the VM without asking the
-  guest to shut down, as pulling the plug would. With an agent the node asks
-  it to `sync` first; without one, shut the guest down or `sync` from its
-  console.
+  guest's programs to end, as pulling the plug would. With an agent the node
+  first has it save its disks (`sync`) and make them read-only, forcing that
+  if a program has a file open, so the next boot has no journal to replay. A
+  program still writing then gets an error. Without an agent, shut the guest
+  down or `sync` from its console.
 - **A guest that turns itself off stays off.** `poweroff` in the guest stops
   the machine, and it is left stopped whatever its `restartPolicy`: that
   policy restarts a guest that stopped by itself, a crash or a `reboot`, and

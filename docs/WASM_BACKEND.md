@@ -229,8 +229,8 @@ and `PATCH` resizing) work on `--backend wasm` under `--machine-dir`:
   and `rdinit=/ih2/machine-init`, which brings up `lo` and optional DHCP `eth0`
   via unkernel's busybox, mounts `/dev/wda` as ext4, copies DHCP's
   `/etc/resolv.conf`, pivots root cleanly onto `/dev/wda`, and execs
-  `/ih2/agentd` as PID 1. Stopping runs `sync` and remounts `/` read-only
-  before stopping `iu` so offline `debugfs` snapshot reads and `e2fsck`
+  `/ih2/agentd` as PID 1. Stopping runs `sync` and makes the disk read-only
+  before stopping `iu`, as on every backend, so offline `debugfs` snapshot reads and `e2fsck`
   (`PATCH` `diskGiB` growth) see a clean filesystem.
 - **Supervision and cleanup.** `machines::supervise` runs on `--backend wasm`,
   so `autostart` brings machines back after a daemon restart, `restartPolicy:
