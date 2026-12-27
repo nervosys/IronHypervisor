@@ -55,6 +55,15 @@ ignore = [
     "RUSTSEC-2026-0371",
     "RUSTSEC-2026-0372",
 
+    # zbus before 6.9.0 stops reading from D-Bus after a message with an
+    # unknown header field (published 2026-12-26). Another program on the same
+    # Linux desktop can cut ih-gui off from the bus, so its screen-reader
+    # support and file dialogs stop working. Availability only: no data is
+    # exposed, and nothing but ih-gui uses zbus. There is nothing to upgrade to:
+    # rfd 0.18 drops zbus, but the newest accesskit_unix (0.24.2) and
+    # atspi-proxies (0.14.0) still need zbus 5. Remove this once they take 6.9.
+    "RUSTSEC-2026-0724",
+
     # chrono and chrono-tz are marked unmaintained (first seen by CI on
     # 2026-11-17, with no change to Cargo.lock). chrono is a direct dependency
     # of about twenty workspace crates for timestamps; chrono-tz only of
