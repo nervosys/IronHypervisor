@@ -848,32 +848,65 @@ fn image_path(state: &AppState, name: &str) -> Result<PathBuf, String> {
     }
 }
 
-/// Stop `id`'s VM, its filesystems synced first when its guest has an agent
-/// to ask. The caller holds [`OPS`]. Reverse connections waiting on or carried
-/// from its guest close with it: nothing else would end them.
+/// Save and close a guest's disks: `sync`, then make every filesystem on a
+/// disk read-only, which leaves its journal empty. Without that the next boot
+/// replays the journal, and an offline read of the image (`debugfs`,
+/// `e2fsck -n`) can miss what is only in it.
+///
+/// `remount` is refused while a program holds a file open for writing, so the
+/// kernel is then told to do it anyway (SysRq `u`; root may ask through `/proc`
+/// whatever `kernel.sysrq` says). It does so in its own time: wait up to 5
+/// seconds, and let the last `sync` wait for the superblock. Exits with 1 when
+/// a disk is still writable. `mounts` and `trigger` are parameters for tests.
+fn close_disks(mounts: &str, trigger: &str) -> String {
+    format!(
+        r#"sync
+mount -o remount,ro / 2>/dev/null
+writable() {{
+    while read -r device _ _ options _; do
+        case "$device $options" in /dev/*" rw"|/dev/*" rw,"*) return 0 ;; esac
+    done <{mounts}
+    return 1
+}}
+writable || exit 0
+echo u 2>/dev/null >{trigger}
+tries=0
+while writable; do
+    [ $tries -lt 50 ] || exit 1
+    tries=$((tries + 1))
+    sleep 0.1
+done
+sync
+"#
+    )
+}
+
+/// Stop `id`'s VM, its disks saved and closed first when its guest has an
+/// agent to ask. The caller holds [`OPS`]. Reverse connections waiting on or
+/// carried from its guest close with it: nothing else would end them.
 async fn halt(state: &AppState, id: &str) {
     let Some(running) = live(|l| l.remove(id)) else {
         return;
     };
     super::forwards::stop(state, id);
     if running.agent {
-        // On `--backend wasm`, `iu` is stopped by signal with no disk flush
-        // hook of its own: remounting `/` read-only after `sync` checkpoints
-        // the ext4 journal cleanly so immediate offline `debugfs` snapshot
-        // reads and `e2fsck` see every write.
-        let cmd = if crate::is_wasm(state) {
-            "sync; mount -o remount,ro / 2>/dev/null || true"
-        } else {
-            "sync"
-        };
-        let _ = running
+        let script = close_disks("/proc/mounts", "/proc/sysrq-trigger");
+        let closed = running
             .vm
             .exec_in_guest(
                 "/bin/sh",
-                &["-c".to_string(), cmd.to_string()],
+                &["-c".to_string(), script],
                 Duration::from_secs(15),
             )
             .await;
+        match closed {
+            Ok(done) if done.exit_code == Some(0) => {}
+            Ok(done) => tracing::warn!(
+                "machine {id}: its disk is saved but not closed ({:?}); the next boot replays its journal",
+                done.exit_code
+            ),
+            Err(e) => tracing::warn!("machine {id}: its disk was not closed: {e}"),
+        }
     }
     if let Err(e) = running.vm.stop().await {
         tracing::warn!("stopping machine {id}: {e}");
@@ -1744,6 +1777,43 @@ mod hung_up_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run [`close_disks`] with `mounts` as the guest's mounts and the
+    /// commands that would touch this computer replaced; `sleep` runs `then`.
+    /// Returns the exit code and what the kernel was asked for.
+    #[cfg(unix)]
+    fn close(mounts: &str, then: &str) -> (Option<i32>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let (table, trigger) = (dir.path().join("mounts"), dir.path().join("trigger"));
+        std::fs::write(&table, mounts).unwrap();
+        let script = format!(
+            "sync() {{ :; }}\nmount() {{ return 32; }}\nsleep() {{ {then}; }}\nT={}\n{}",
+            table.display(),
+            close_disks(&table.to_string_lossy(), &trigger.to_string_lossy()),
+        );
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .status()
+            .unwrap();
+        let asked = std::fs::read_to_string(&trigger).unwrap_or_default();
+        (status.code(), asked)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stopping_machines_disks_are_closed_even_with_files_open() {
+        let others = "tmpfs /tmp tmpfs rw,relatime 0 0\nbuild /mnt/e/build 9p rw,sync 0 0\n";
+        // Closed by `remount`: the kernel is not asked for more.
+        let closed = format!("/dev/root / ext4 ro,relatime 0 0\n{others}");
+        assert_eq!(close(&closed, ":"), (Some(0), String::new()));
+        // Still open: the kernel is asked, and waited for.
+        let open = format!("/dev/root / ext4 rw,relatime 0 0\n{others}");
+        let obeys = "echo '/dev/root / ext4 ro,relatime 0 0' >$T";
+        assert_eq!(close(&open, obeys), (Some(0), "u\n".into()));
+        // A second disk counts, and one that never closes is reported.
+        let second = format!("{closed}/dev/sdb /data ext4 rw 0 0\n");
+        assert_eq!(close(&second, ":"), (Some(1), "u\n".into()));
+    }
 
     /// A machine written before networks existed still loads, with none.
     /// A processor count that cannot be honoured is refused at creation,
