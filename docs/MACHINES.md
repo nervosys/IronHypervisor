@@ -765,7 +765,11 @@ curl.exe -X POST localhost:3980/templates -d '{\"templateID\":\"debian\",\"image
 
 - **Permission.** The node must run as an administrator, or as a member of the
   *Hyper-V Administrators* group (which takes effect at the next sign-in).
-  Clients need neither.
+  Clients need neither. Windows' own service reads the kernel and a template's
+  initramfs as SYSTEM, so SYSTEM must be able to read the node's temporary
+  folder (`TEMP`), where templates are kept. A folder that only your account
+  may open makes creating a machine fail with `0x80070005`, and the message
+  names the files.
 - **Kernel and disk tools** come from an installed WSL (`WSL\tools\kernel` and
   `WSL\system.vhd` in Program Files). No WSL distribution is needed or used.
 - **The root disk** is `root.vhdx`, which grows as it is written. A first,
