@@ -848,26 +848,37 @@ fn image_path(state: &AppState, name: &str) -> Result<PathBuf, String> {
     }
 }
 
-/// Save and close a guest's disks: `sync`, then make every filesystem on a
-/// disk read-only, which leaves its journal empty. Without that the next boot
-/// replays the journal, and an offline read of the image (`debugfs`,
-/// `e2fsck -n`) can miss what is only in it.
+/// Save and close a guest's disks: `sync`, then freeze every filesystem on a
+/// disk. Freezing holds back new writes, saves what was written and empties
+/// the journal, so the next boot replays nothing, and an offline read of the
+/// image (`debugfs`, `e2fsck -n`) misses nothing. A freeze ends with the VM.
 ///
-/// `remount` is refused while a program holds a file open for writing, so the
-/// kernel is then told to do it anyway (SysRq `u`; root may ask through `/proc`
-/// whatever `kernel.sysrq` says). It does so in its own time: wait up to 5
-/// seconds, and let the last `sync` wait for the superblock. Exits with 1 when
-/// a disk is still writable. `mounts` and `trigger` are parameters for tests.
+/// `fsfreeze` is the guest's own or BusyBox's. If it cannot freeze them all,
+/// they are thawed, since a frozen one can hold up what follows, and made
+/// read-only instead: by `remount`, or, since that is refused while a
+/// program holds a file open for writing, by the kernel (SysRq `u`; root may
+/// ask through `/proc` whatever `kernel.sysrq` says). The kernel saves nothing
+/// first: a file being written then can end in zeros, which is why it comes
+/// last. It works in its own time: wait up to 5 seconds. Exits with 1 when a
+/// disk is still open. `mounts` and `trigger` are parameters for tests.
 fn close_disks(mounts: &str, trigger: &str) -> String {
     format!(
-        r#"sync
-mount -o remount,ro / 2>/dev/null
-writable() {{
-    while read -r device _ _ options _; do
-        case "$device $options" in /dev/*" rw"|/dev/*" rw,"*) return 0 ;; esac
+        r#"disks() {{
+    seen=" "
+    while read -r device point _ options _; do
+        case "$device $options" in /dev/*" rw"|/dev/*" rw,"*) ;; *) continue ;; esac
+        case "$seen" in *" $device "*) continue ;; esac
+        seen="$seen$device "
+        "$@" "$point" || return 1
     done <{mounts}
-    return 1
 }}
+freeze() {{ fsfreeze --freeze "$1" 2>/dev/null || busybox fsfreeze --freeze "$1" 2>/dev/null; }}
+thaw() {{ fsfreeze --unfreeze "$1" 2>/dev/null || busybox fsfreeze --unfreeze "$1" 2>/dev/null || :; }}
+writable() {{ ! disks false; }}
+sync
+disks freeze && exit 0
+disks thaw
+mount -o remount,ro / 2>/dev/null
 writable || exit 0
 echo u 2>/dev/null >{trigger}
 tries=0
@@ -1779,15 +1790,18 @@ mod tests {
     use super::*;
 
     /// Run [`close_disks`] with `mounts` as the guest's mounts and the
-    /// commands that would touch this computer replaced; `sleep` runs `then`.
-    /// Returns the exit code and what the kernel was asked for.
+    /// commands that would touch this computer replaced: `sleep` runs `then`,
+    /// and `fsfreeze` works on the mount points in `freezes`. Returns the exit
+    /// code and what the kernel was asked for.
     #[cfg(unix)]
-    fn close(mounts: &str, then: &str) -> (Option<i32>, String) {
+    fn close(mounts: &str, then: &str, freezes: &str) -> (Option<i32>, String) {
         let dir = tempfile::tempdir().unwrap();
         let (table, trigger) = (dir.path().join("mounts"), dir.path().join("trigger"));
         std::fs::write(&table, mounts).unwrap();
         let script = format!(
-            "sync() {{ :; }}\nmount() {{ return 32; }}\nsleep() {{ {then}; }}\nT={}\n{}",
+            "sync() {{ :; }}\nmount() {{ return 32; }}\nsleep() {{ {then}; }}\n\
+             fsfreeze() {{ case \" {freezes} \" in *\" $2 \"*) ;; *) return 1 ;; esac; }}\n\
+             busybox() {{ return 127; }}\nT={}\n{}",
             table.display(),
             close_disks(&table.to_string_lossy(), &trigger.to_string_lossy()),
         );
@@ -1803,16 +1817,22 @@ mod tests {
     #[test]
     fn a_stopping_machines_disks_are_closed_even_with_files_open() {
         let others = "tmpfs /tmp tmpfs rw,relatime 0 0\nbuild /mnt/e/build 9p rw,sync 0 0\n";
-        // Closed by `remount`: the kernel is not asked for more.
+        // Closed already: the kernel is not asked for more.
         let closed = format!("/dev/root / ext4 ro,relatime 0 0\n{others}");
-        assert_eq!(close(&closed, ":"), (Some(0), String::new()));
-        // Still open: the kernel is asked, and waited for.
+        assert_eq!(close(&closed, ":", ""), (Some(0), String::new()));
+        // Frozen: still listed as writable, and closed all the same. A disk
+        // mounted twice is frozen once.
         let open = format!("/dev/root / ext4 rw,relatime 0 0\n{others}");
+        assert_eq!(close(&open, ":", "/"), (Some(0), String::new()));
+        let twice = format!("{open}/dev/root /again ext4 rw 0 0\n");
+        assert_eq!(close(&twice, ":", "/"), (Some(0), String::new()));
+        // Nothing to freeze it with: the kernel is asked, and waited for.
         let obeys = "echo '/dev/root / ext4 ro,relatime 0 0' >$T";
-        assert_eq!(close(&open, obeys), (Some(0), "u\n".into()));
+        assert_eq!(close(&open, obeys, ""), (Some(0), "u\n".into()));
         // A second disk counts, and one that never closes is reported.
-        let second = format!("{closed}/dev/sdb /data ext4 rw 0 0\n");
-        assert_eq!(close(&second, ":"), (Some(1), "u\n".into()));
+        let second = format!("{open}/dev/sdb /data ext4 rw 0 0\n");
+        assert_eq!(close(&second, ":", "/ /data"), (Some(0), String::new()));
+        assert_eq!(close(&second, ":", "/"), (Some(1), "u\n".into()));
     }
 
     /// A machine written before networks existed still loads, with none.
