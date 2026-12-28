@@ -75,6 +75,10 @@ use crate::{AgentError, Result};
 /// Hyper-V Administrators group.
 pub const ACCESS_DENIED: i32 = 0x8037_011B_u32 as i32;
 
+/// `E_ACCESSDENIED`: creating the VM, one of the files its description names
+/// could not be opened.
+const FILE_DENIED: i32 = 0x8007_0005_u32 as i32;
+
 /// The most of the guest's console kept.
 const CONSOLE_BYTES: usize = 1 << 20;
 
@@ -306,6 +310,20 @@ fn check(what: &str, code: i32, detail: &str) -> Result<()> {
     )))
 }
 
+/// Why a VM was not created when Windows answers [`FILE_DENIED`], which names
+/// no file. The disks were opened to the VM itself by `HcsGrantVmAccess`; the
+/// kernel and the initramfs are read by the service, as SYSTEM.
+fn unopened(config: &HcsGuestConfig) -> String {
+    let mut files = config.kernel.display().to_string();
+    if let Some(initrd) = &config.initrd {
+        files = format!("{files} and {}", initrd.display());
+    }
+    format!(
+        "Windows' virtual machine service could not open a file. It runs as SYSTEM, which must \
+         be allowed to read {files}"
+    )
+}
+
 /// The VM's description, in HCS's schema 2.
 fn document(config: &HcsGuestConfig, pipe: &str) -> Value {
     let mut cmdline = "console=ttyS0,115200 panic=-1".to_string();
@@ -394,8 +412,14 @@ impl Operation {
     /// Wait for what was started with this operation, `started` being what
     /// starting it returned.
     fn finish(&self, what: &str, started: i32) -> Result<()> {
+        let (code, detail) = self.outcome(started);
+        check(what, code, &detail)
+    }
+
+    /// The code the operation ended with, and what HCS said about it.
+    fn outcome(&self, started: i32) -> (i32, String) {
         if started < 0 {
-            return check(what, started, "");
+            return (started, String::new());
         }
         let mut text: *mut u16 = std::ptr::null_mut();
         // SAFETY: the operation is open, and `text` takes one string.
@@ -409,7 +433,7 @@ impl Operation {
                 LocalFree(text.cast());
             }
         }
-        check(what, code, &detail)
+        (code, detail)
     }
 }
 
@@ -699,7 +723,11 @@ impl HcsGuest {
         if !system.is_null() {
             self.system = Some(System(system));
         }
-        operation.finish("creating the VM", started)?;
+        let (code, mut detail) = operation.outcome(started);
+        if code == FILE_DENIED {
+            detail = unopened(config);
+        }
+        check("creating the VM", code, &detail)?;
 
         let operation = Operation::new()?;
         // SAFETY: an open system and operation, and no options.
@@ -833,6 +861,21 @@ mod tests {
             shares: Vec::new(),
             gpu: false,
         }
+    }
+
+    /// Windows' own answer is a bare code: say which files to look at.
+    #[test]
+    fn a_file_windows_may_not_open_is_named() {
+        let mut config = config();
+        let said = check("creating the VM", FILE_DENIED, &unopened(&config));
+        let said = said.unwrap_err().to_string();
+        assert!(said.contains("0x80070005"), "{said}");
+        assert!(
+            said.contains(r"SYSTEM, which must be allowed to read C:\k and C:\i"),
+            "{said}"
+        );
+        config.initrd = None;
+        assert!(unopened(&config).ends_with(r"read C:\k"));
     }
 
     #[test]
