@@ -110,10 +110,11 @@ ih sandbox vm machine type cloud-01 cirros            # type at its serial conso
   types the request body at it. Without an agent it is the only way in.
 - **Stopping** such a machine from the API stops the VM without asking the
   guest's programs to end, as pulling the plug would. With an agent the node
-  first has it save its disks (`sync`) and make them read-only, forcing that
-  if a program has a file open, so the next boot has no journal to replay. A
-  program still writing then gets an error. Without an agent, shut the guest
-  down or `sync` from its console.
+  first has it save and freeze its disks, so the next boot has no journal to
+  replay. A program still writing waits, and what it had not yet written is
+  lost. A guest without `fsfreeze` (BusyBox's will do) has its disks made
+  read-only instead, and a file being written then can end in zeros. Without
+  an agent, shut the guest down or `sync` from its console.
 - **A guest that turns itself off stays off.** `poweroff` in the guest stops
   the machine, and it is left stopped whatever its `restartPolicy`: that
   policy restarts a guest that stopped by itself, a crash or a `reboot`, and
